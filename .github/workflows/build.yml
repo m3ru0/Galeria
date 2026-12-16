@@ -1,0 +1,70 @@
+name: Build Galeria APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare pixel-exact launcher icon
+        run: |
+          python3 - << 'EOF'
+          import os
+          from PIL import Image
+
+          os.makedirs("app/src/main/res/drawable-nodpi", exist_ok=True)
+          out_path = "app/src/main/res/drawable-nodpi/ic_launcher_art.png"
+
+          candidates = ["Picturescover.jpg", "Picturescover.png", "picturescover.jpg", "picturescover.png", "icon.jpg", "icon.png"]
+          src = next((c for c in candidates if os.path.exists(c)), None)
+
+          if src:
+              canvas_size = 432
+              safe_size = 276
+              canvas = Image.new("RGBA", (canvas_size, canvas_size), (255, 255, 255, 255))
+              img = Image.open(src).convert("L")
+              bw = img.point(lambda p: 0 if p < 180 else 255, mode="1").convert("RGBA")
+              inv = img.point(lambda p: 255 if p < 180 else 0)
+              bbox = inv.getbbox()
+              if bbox:
+                  cropped = bw.crop(bbox)
+                  w, h = cropped.size
+                  scale = min(safe_size / w, safe_size / h)
+                  new_w = max(1, int(round(w * scale)))
+                  new_h = max(1, int(round(h * scale)))
+                  resized = cropped.resize((new_w, new_h), resample=Image.Resampling.NEAREST)
+                  offset_x = (canvas_size - new_w) // 2
+                  offset_y = (canvas_size - new_h) // 2
+                  canvas.paste(resized, (offset_x, offset_y))
+              canvas.save(out_path, "PNG")
+              print("Updated pixel icon from:", src)
+          elif os.path.exists(out_path):
+              print("Using bundled pixel icon at:", out_path)
+          EOF
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Galeria-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
