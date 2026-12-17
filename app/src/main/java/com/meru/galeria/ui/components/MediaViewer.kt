@@ -7,8 +7,12 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -27,10 +31,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem as ExoMediaItem
@@ -45,6 +52,7 @@ import com.meru.galeria.model.MediaExifInfo
 import com.meru.galeria.model.MediaItem
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 @kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -88,6 +96,7 @@ fun MediaViewer(
         HorizontalPager(
             state = pagerState,
             userScrollEnabled = !isCurrentZoomed,
+            key = { page -> "${items[page].isVideo}_${items[page].id}" },
             modifier = Modifier.fillMaxSize()
         ) { page ->
             val item = items[page]
@@ -103,6 +112,7 @@ fun MediaViewer(
             } else {
                 ZoomableImagePage(
                     item = item,
+                    isActive = isPageActive,
                     onZoomStateChanged = { zoomed ->
                         if (isPageActive) isCurrentZoomed = zoomed
                     },
@@ -288,41 +298,92 @@ private fun DetailRow(label: String, value: String) {
 @Composable
 private fun ZoomableImagePage(
     item: MediaItem,
+    isActive: Boolean,
     onZoomStateChanged: (Boolean) -> Unit,
     onTap: () -> Unit
 ) {
     var scale by remember(item.id) { mutableFloatStateOf(1f) }
     var offset by remember(item.id) { mutableStateOf(Offset.Zero) }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
 
-    LaunchedEffect(scale) {
-        onZoomStateChanged(scale > 1.05f)
+    LaunchedEffect(isActive) {
+        if (!isActive) {
+            scale = 1f
+            offset = Offset.Zero
+        }
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .onSizeChanged { containerSize = it }
             .pointerInput(item.id) {
                 detectTapGestures(
                     onDoubleTap = {
-                        if (scale > 1.1f) {
+                        if (scale > 1.05f) {
                             scale = 1f
                             offset = Offset.Zero
+                            onZoomStateChanged(false)
                         } else {
                             scale = 2.6f
+                            onZoomStateChanged(true)
                         }
                     },
                     onTap = { onTap() }
                 )
             }
             .pointerInput(item.id) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    val nextScale = (scale * zoom).coerceIn(1f, 5f)
-                    scale = nextScale
-                    offset = if (nextScale > 1.05f) {
-                        offset + pan
-                    } else {
-                        Offset.Zero
-                    }
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    var pastTouchSlop = false
+                    val touchSlop = viewConfiguration.touchSlop
+                    var panAccum = Offset.Zero
+                    var zoomAccum = 1f
+
+                    do {
+                        val event = awaitPointerEvent()
+                        val canceled = event.changes.any { it.isConsumed }
+                        val pressedCount = event.changes.count { it.pressed }
+
+                        // Solo consumir gestos si hay pellizco (2+ dedos) o zoom activo
+                        if (!canceled && (pressedCount >= 2 || scale > 1.01f)) {
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+
+                            if (!pastTouchSlop) {
+                                zoomAccum *= zoomChange
+                                panAccum += panChange
+                                val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                                val zoomMotion = abs(1f - zoomAccum) * centroidSize
+                                val panMotion = panAccum.getDistance()
+                                if (zoomMotion > touchSlop || panMotion > touchSlop || pressedCount >= 2) {
+                                    pastTouchSlop = true
+                                }
+                            }
+
+                            if (pastTouchSlop) {
+                                val nextScale = (scale * zoomChange).coerceIn(1f, 5f)
+                                scale = nextScale
+                                if (nextScale > 1.01f) {
+                                    val maxX = (containerSize.width * (nextScale - 1f)) / 2f
+                                    val maxY = (containerSize.height * (nextScale - 1f)) / 2f
+                                    val candidate = offset + panChange
+                                    offset = Offset(
+                                        x = candidate.x.coerceIn(-maxX, maxX),
+                                        y = candidate.y.coerceIn(-maxY, maxY)
+                                    )
+                                } else {
+                                    offset = Offset.Zero
+                                }
+                                onZoomStateChanged(nextScale > 1.05f)
+                                event.changes.forEach { change ->
+                                    if (change.positionChanged()) {
+                                        change.consume()
+                                    }
+                                }
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
                 }
             },
         contentAlignment = Alignment.Center
